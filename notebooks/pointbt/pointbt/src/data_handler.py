@@ -11,11 +11,12 @@ data handler
 import random
 import pickle
 import itertools
-from collections import deque
+from collections import deque, defaultdict
 from typing import Tuple
 import os
 import sys
 import cv2
+import glob
 
 import numpy as np
 import pandas as pd
@@ -23,60 +24,73 @@ import matplotlib.pyplot as plt
 from PIL import Image
 from tqdm.notebook import tqdm
 import torch
+import torch.nn as nn
 import torch.utils.data as data
 from torch.utils.data import random_split
 import torchvision.transforms as transforms
 from sklearn.decomposition import PCA
 from sklearn.metrics import davies_bouldin_score
 
-from .RBC_loader import Smear_tiff, show_get_img, show_get_img2
+from openslide import OpenSlide, OpenSlideError
+from scipy.spatial import KDTree
+
+from .models.point_bt import Image2Feature
 
 
-class SmearDataset_RBC_BG(torch.utils.data.Dataset):
+class SmearDataset_RBC(torch.utils.data.Dataset):
     """
-    # 赤血球とその近辺の背景画像をまとめたデータセット
-
+    画像をメモリに読み込む高速版
+    メモリ効率化のため、PILオブジェクトではなくnumpy配列(uint8)で保持する
     """
-    def __init__(
-            self,
-            image_lst
-        ):
-        self.image_lst = image_lst
+    def __init__(self, image_lst, transform=None):
+        self.transform = transform
+        self.images = [] 
+
+        print(f"Loading {len(image_lst)} images to memory...")
+        
+        for image_path in tqdm(image_lst):
+            # 1. 画像を開いてRGB変換
+            with Image.open(image_path) as img:
+                img = img.convert('RGB')
+                # 2. ここで numpy array (uint8) に変換してリストに入れる
+                #    これによりファイルハンドルは確実に閉じられ、メモリもコンパクトになる
+                self.images.append(np.array(img))
         
     def __len__(self):
-        return len(self.image_lst)
+        return len(self.images)
     
     def __getitem__(self, idx):
-        image_rbc = self.image_lst[idx][0]
-        image_bg = self.image_lst[idx][1]
+        # 3. 取り出す時に PIL Image に戻す
+        #    (多くのTorchvision TransformsはPIL入力を期待するため)
+        img_array = self.images[idx]
+        image_rbc = Image.fromarray(img_array)
 
-        return image_rbc, image_bg # ラベルとして背景画像を返す
+        # ここではtransformは適用しない（Dataset_SSL側でやるため）
+        # もしこのクラス単体で使うならここで self.transform(image_rbc) する
+        
+        return image_rbc
 
 
-class Dataset_SSL_add_BG(torch.utils.data.Dataset): # 二つの画像をセットで同じaugをかける
+class Dataset_SSL(torch.utils.data.Dataset): 
     """
-    # SSL用にAugをかけた二つの画像をセットにし、まとめたデータセット (背景もあるため2x2=4枚で1セット)
-    # BT用、Aug用のtransformはimage_aug.pyに記載
-    
+    SSL用: 1枚の画像から2つのAugmentationビューを作る
     """
     def __init__(self, mydataset, transform):
         if transform is None:
             raise ValueError('!! Give transform !!')
         self.transform = transform
-        if len(mydataset) > 1:
-            raise ValueError('!! Add a dataset that you have not SPLIT! !!')
-        self.input = mydataset[0] #mydatasetがlist形式のためmydataset[0]であることに注意　
-
+        self.input = mydataset 
 
     def __len__(self):
         return len(self.input)
 
     def __getitem__(self, idx):
-        rbc_np, bg_np = self.input[idx]
-        rbc = Image.fromarray(rbc_np) 
-        bg = Image.fromarray(bg_np)
-        y1, y2, b1, b2 = self.transform([rbc, bg])
-        return y1, y2, b1, b2
+        # input (SmearDataset_RBC) から PIL Image が返ってくる
+        rbc = self.input[idx]
+        
+        # transformで2枚の画像(y1, y2)に変換
+        y1, y2 = self.transform(rbc)
+        return y1, y2
 
 
 # ===================== 書き換えた ===================== #
@@ -87,7 +101,7 @@ def get_patch_data(os_obj, loc, patch_size=1024):
         wsi_img = os_obj.read_region(location=loc, level=0, size=(patch_size, patch_size)).convert("RGB")
         img_arr = np.array(wsi_img, dtype=np.uint8)
         del wsi_img
-    except OpenSlideError:
+    except Exception:
         return None, None
 
     gray = cv2.cvtColor(img_arr, cv2.COLOR_RGB2GRAY)
@@ -150,10 +164,10 @@ def extract_rbc_crops(img_arr, binary, patch_size=1024, rbc_radius=60, target_si
 
     return rbc_crops, final_centroids
 
-def create_dataset_from_wsi(tif_file, patch_size=1024, goal=10000, check_detect=True):
+def create_dataset_from_wsi(tif_file, patch_size=1024, goal=10000, save_dir="", check_detect=True):
     """
     WSIから赤血球画像のみを収集する
-    Return: [img1, img2, ...] (ペアではなく画像のリスト)
+    Return: [img1, img2, ...] (ペアではなく画像のパスのリスト)
     """
     try:
         os_obj = OpenSlide(tif_file)
@@ -170,11 +184,11 @@ def create_dataset_from_wsi(tif_file, patch_size=1024, goal=10000, check_detect=
     ))
     random.shuffle(loc_pairs)
 
-    total_data = deque()
-    
+    save_paths = deque()
+    count = 0
     with tqdm(total=goal, desc="Collecting RBCs", leave=False, position=1) as pbar:
         for loc_n, xy in enumerate(loc_pairs):
-            if len(total_data) >= goal: break
+            if len(save_paths) >= goal: break
                 
             x = int(xy[0] * patch_size + buffer)
             y = int(xy[1] * patch_size + buffer)
@@ -196,73 +210,122 @@ def create_dataset_from_wsi(tif_file, patch_size=1024, goal=10000, check_detect=
                     if detect_structural_line_spike(rbc_img):
                         pass # ゴミ
                     else:
-                        total_data.append(rbc_img) # 画像単体を追加
+                        filename = f"{count:06}.png"
+                        # ==== 接頭辞はAxioScanに合わせたハードコード ====
+                        filename_only = os.path.basename(tif_file)
+                        filename_head = filename_only.split("_")[0]+filename_only.split("_")[1]+filename_only.split("_")[2]+filename_only.split(".")[0].split("-")[-1]
+                        # =============================================
+                        save_path = os.path.join(save_dir, filename_head+"_"+filename) # _で区切ることで後のPointNetの側の群分けを可能にする、ここもハードコード
+                        img_bgr = cv2.cvtColor(rbc_img, cv2.COLOR_RGB2BGR)
+                        cv2.imwrite(save_path, img_bgr)
+                        save_paths.append(save_path) # 画像pathを追加
                         pbar.update(1)
-                        if len(total_data) >= goal: break
+                        count += 1
+                        if count >= goal: break
                 else:
                     pass # ボケ
 
             # 確認用可視化 (ゴール達成時のみ)
-            if len(total_data) >= goal and check_detect:
-                _visualize_check(img_arr, centroids, len(total_data))
+            if len(save_paths) >= goal and check_detect:
+                _visualize_check(img_arr, centroids, len(save_paths))
                 break
 
     os_obj.close()
     
-    total_image = list(total_data)[:goal]
-    
-    if check_detect and len(total_image) > 0:
-        print(f"Collected {len(total_image)} images.")
-        _show_sample_grid(total_image[:16])
+    if check_detect and len(save_paths) > 0:
+        print(f"Collected {len(save_paths)} images.")
+        _show_sample_grid(list(save_paths)[:16])
 
-    return total_image
+    return list(save_paths)
+
+
+def _visualize_check(img_arr, centroids, count):
+    """ 検出位置の確認 """
+    plt.figure(figsize=(8, 8))
+    plt.imshow(img_arr)
+    if len(centroids) > 0:
+        plt.scatter(centroids[:, 0], centroids[:, 1], s=50, marker='h', c='orangered')
+    plt.title(f"Check: {count} images collected")
+    plt.show()
+
+def _show_sample_grid(image_paths):
+    """ 収集した画像のグリッド表示 (単体画像用) """
+    if not image_paths: return
+    num = len(image_paths)
+    rows = (num - 1) // 4 + 1
+    fig = plt.figure(figsize=(8, rows * 2))
+    for i, path in enumerate(image_paths):
+        ax = fig.add_subplot(rows, 4, i + 1)
+        img = cv2.cvtColor(cv2.imread(path), cv2.COLOR_BGR2RGB)
+        ax.imshow(img)
+        ax.axis('off')
+    plt.tight_layout()
+    plt.show()
 
 
 # ===================== 書き換えた ===================== #
 
+# ===================================================== #
+def laplacian_filter(rgb_array, threshold=10):
+    # RGB → グレースケール
+    gray = cv2.cvtColor(rgb_array, cv2.COLOR_RGB2GRAY)
+
+    # ラプラシアンフィルタ
+    laplacian = cv2.Laplacian(gray, cv2.CV_64F)
+
+    # シャープネス（ピントの指標）
+    sharpness = laplacian.var()
+
+    return sharpness > threshold
+
+def detect_structural_line_spike(img_rgb, diff_thresh=5, window_ratio=0.2):
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape
+
+    # プロファイル取得
+    col_profile = np.mean(gray, axis=0)
+    row_profile = np.mean(gray, axis=1)
+
+    col_diff = np.abs(np.diff(col_profile))
+    row_diff = np.abs(np.diff(row_profile))
+
+    # スパイクが画像の中央付近に集中してるかをチェック
+    col_center = w // 2
+    row_center = h // 2
+    win_c = int(w * window_ratio)
+    win_r = int(h * window_ratio)
+
+    vertical_spike = np.max(col_diff[col_center - win_c: col_center + win_c]) > diff_thresh
+    horizontal_spike = np.max(row_diff[row_center - win_r: row_center + win_r]) > diff_thresh
+
+    return vertical_spike or horizontal_spike
+
+# ===================================================== #
+
 def prep_dataset(total_image, splitn=1):
     if splitn > 1:
         random.shuffle(total_image)
-        my_datasets = [SmearDataset_RBC_BG(i) for i in np.array_split(total_image, splitn)]
+        my_datasets = [SmearDataset_RBC(i) for i in np.array_split(total_image, splitn)]
     else:
-        my_datasets = [SmearDataset_RBC_BG(total_image)]
+        my_datasets = [SmearDataset_RBC(total_image)]
 
     return my_datasets
 
 
-def prep_bgcor_dataset(
+def prep_imagepath_dataset(
     image_path, 
     num_rbc=2000, 
     show_imagedata=True, 
     ssl_transform=None, 
-    data_save=False, 
-    save_path="rbc_bg_dataset.npz"
+    save_path="data/save/path"
     )  -> Tuple[torch.utils.data.Dataset, torch.utils.data.Dataset]:
-    if type(image_path) == str:
-        image_paths = [image_path]
-    elif type(image_path) == list:
-        image_paths = image_path
-
-    np_img_lst = []
-    for path in tqdm(image_paths, desc="Processing images", position=0):
-        total_image =  prep_rbc_and_bg_data(path, patch_size=1024, goal=num_rbc, check_ditect=show_imagedata)
-        np_img_lst.extend(total_image)
-
-    if data_save:
-        rbc_images = [pair[0] for pair in np_img_lst]
-        bg_images = [pair[1] for pair in np_img_lst]
-        rbc_array = np.array(rbc_images)
-        bg_array = np.array(bg_images)
-        np.savez_compressed(save_path, rbc=rbc_array, bg=bg_array)
-
-    return _create_and_split_dataset(np_img_lst, ssl_transform)
-
-def load_bgcor_dataset(npz_path, ssl_transform=None):
-    data = np.load(npz_path)
-    rbc_array = data['rbc']
-    bg_array = data['bg']
-
-    np_img_lst = [list(pair) for pair in zip(rbc_array, bg_array)]
+    if len(glob.glob(os.path.join(save_path, "*.png"))) > 0:
+        np_img_lst = glob.glob(os.path.join(save_path, "*.png"))
+    else:
+        np_img_lst = []
+        for path in tqdm(image_path, desc="Processing images", position=0):
+            total_image =  create_dataset_from_wsi(path, patch_size=1024, goal=num_rbc, save_dir=save_path, check_detect=show_imagedata)
+            np_img_lst.extend(total_image)
 
     return _create_and_split_dataset(np_img_lst, ssl_transform)
 
@@ -277,7 +340,7 @@ def _create_and_split_dataset(
     リストからデータセットを作成し、訓練/テスト用に分割する内部関数
     """
     smeardataset = prep_dataset(np_img_lst, splitn=1)
-    mydataset = Dataset_SSL_add_BG(smeardataset, ssl_transform)
+    mydataset = Dataset_SSL(smeardataset[0], ssl_transform)
     
     dataset_size = len(mydataset)
     train_size = int(split_ratio * dataset_size)
@@ -337,8 +400,7 @@ def _worker_init_fn(worker_id):
     np.random.seed(np.random.get_state()[1][0] + worker_id)
 
 
-def prep_smeardata_ss_bgcor(
-    load_data:bool=True,
+def prep_smeardata_ssl(
     path=None, 
     num_rbc=2000, 
     batch_size:int=0, 
@@ -346,16 +408,249 @@ def prep_smeardata_ss_bgcor(
     shuffle=(True, False),
     num_workers:int=2, 
     pin_memory:bool=True, 
-    dataset_save:bool=True,
-    save_path="rbc_bg_dataset.npz",
+    save_path="data/save/path",
     show_imagedata:bool=True
     ) -> Tuple[torch.utils.data.DataLoader, torch.utils.data.DataLoader]:
-    if load_data:
-        train_dataset, test_dataset = load_bgcor_dataset(path, ssl_transform=ssl_transform)
+    train_dataset, test_dataset = prep_imagepath_dataset(
+        path, num_rbc=num_rbc, show_imagedata=show_imagedata, ssl_transform=ssl_transform, save_path=save_path 
+        )
+
+    train_loader = prep_dataloader(
+        train_dataset, batch_size, shuffle[0], num_workers, pin_memory
+        )
+    test_loader = prep_dataloader(
+        test_dataset, batch_size, shuffle[1], num_workers, pin_memory
+        )    
+
+        
+    return train_loader, test_loader
+
+
+# 以下pointbt用、適宜変更 ==============================================================
+
+
+# === 1. 推論用のデータセット定義 ===
+class InferenceDataset(torch.utils.data.Dataset):
+    def __init__(self, file_paths, resize=(64, 64)):# resizeは後で外からさわれるようにする、具体的にはcropサイズに変更
+        self.file_paths = file_paths
+        self.transform = transforms.Compose([
+            transforms.Resize(resize), # PILのままリサイズの方が速いことが多い
+            transforms.ToTensor(),     # (C, H, W) になり、0-1に正規化される
+            transforms.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
+        ])
+
+    def __len__(self):
+        return len(self.file_paths)
+
+    def __getitem__(self, idx):
+        path = self.file_paths[idx]
+        with Image.open(path) as i:
+            pil_img = i.convert('RGB')
+        
+        img_tensor = self.transform(pil_img)
+        # ファイル名も返して、保存時に使う
+        filename = os.path.basename(path)
+        return img_tensor, filename
+
+# === 2. メインの変換関数 ===
+def image2feature(data_path, save_dir, backbone_nn, latent_id, backbone_projector, batch_size=256, device="cuda"):
+    os.makedirs(save_dir, exist_ok=True)
+    
+    # ファイルリスト取得
+    all_files = glob.glob(os.path.join(data_path, "*.png"))
+    if not all_files:
+        print("画像が見つかりません！")
+        return
+
+    # Dataset & DataLoader (高速化の鍵)
+    dataset = InferenceDataset(all_files, resize=(64, 64))
+    loader = torch.utils.data.DataLoader(dataset, batch_size=batch_size, shuffle=False, num_workers=4, pin_memory=True)
+
+    # モデルの準備
+    rbc_encoder = Image2Feature(backbone_nn, latent_id=latent_id, projector=backbone_projector)
+    rbc_encoder.to(device)
+    rbc_encoder.eval()  # ★重要: 評価モード
+
+    print(f"Start processing {len(all_files)} images...")
+
+    # ★重要: 勾配計算なしでメモリ節約
+    with torch.no_grad():
+        for images, filenames in tqdm(loader):
+            images = images.to(device) # (Batch, C, H, W)
+
+            # 推論 (Batch分まとめて計算)
+            features = rbc_encoder(images) # (Batch, Feature_Dim)
+
+            # GPUからCPUへ戻し、Numpy化
+            features = features.cpu().numpy().astype(np.float32) # ★重要: float32
+
+            # 1個ずつ保存
+            for i, filename in enumerate(filenames):
+                # 特徴量ベクトルを取り出す
+                feat_vec = features[i] 
+                
+                # 保存パス
+                save_name = os.path.splitext(filename)[0] + ".npz"
+                save_path = os.path.join(save_dir, save_name)
+                
+                # 保存
+                np.savez_compressed(save_path, feats=feat_vec) # ここのfeatsをprep_pointnet_dataset内のキーと一致させる必要あり
+
+    print("完了！")
+    
+
+class PointDataset_RBC(torch.utils.data.Dataset):
+    """
+    特徴量ベクトル(npz)を扱う軽量版データセット
+    画像処理は事前に行われているため、ここでは単にデータを返すだけ
+    """
+    def __init__(self, feature_pair_lst):
+        """
+        Args:
+            feature_pair_lst: List[Tuple[np.ndarray, np.ndarray]]
+            ペアになった特徴量配列のリスト。
+            各要素は ( (N, Dim), (N, Dim) ) の形になっていることを想定。
+        """
+        self.pairs = feature_pair_lst
+        print(f"Dataset initialized with {len(self.pairs)} pairs.")
+
+    def __len__(self):
+        return len(self.pairs)
+    
+    def __getitem__(self, idx):
+        # 既に (N, Dim) の numpy array になっているので、Tensorにするだけ
+        feat_set1, feat_set2 = self.pairs[idx]
+        
+        # float32に変換
+        set1_tensor = torch.from_numpy(feat_set1).float()
+        set2_tensor = torch.from_numpy(feat_set2).float()
+        
+        return set1_tensor, set2_tensor
+
+def prep_pointnet_dataset(
+    save_path="data/rbc_features", # npzの保存場所
+    n_rbc_set=100,
+    expansion_factor=10, # ★追加: データを何倍に拡張するか (疑似Augmentation)
+    split_ratio=0.8,
+    random_seed=24771
+    ) -> Tuple[torch.utils.data.Dataset, torch.utils.data.Dataset]:
+    
+    os.makedirs(save_path, exist_ok=True)
+    feature_pair_lst = []
+
+    # npzファイルを探す
+    all_files = glob.glob(os.path.join(save_path, "*.npz"))
+    
+    # === A. 既に特徴量(npz)がある場合 ===
+    if len(all_files) > 0:
+        print(f"Found {len(all_files)} feature files. Loading...")
+        
+        # 1. スライドIDごとにファイルをグルーピング
+        slide_dict = defaultdict(list)
+        for path in tqdm(all_files, desc="Grouping by Slide ID"):
+            filename = os.path.basename(path)
+            # ファイル名規則: "SlideID_....npz" を想定
+            slide_id = filename.split("_")[0]
+            slide_dict[slide_id].append(path)
+
+        # 2. 各スライドごとにデータを読み込み、拡張しながらペアを作成
+        for slide_id, file_paths in tqdm(slide_dict.items(), desc="Creating Augmented Pairs"):
+            
+            # --- ここでスライド内の全特徴量をメモリにロード ---
+            # I/O回数を減らすため一気に読み込む
+            slide_features = []
+            for p in file_paths:
+                try:
+                    # np.loadは辞書形式を返すので、キー'feats'を指定
+                    # (前のコードで save_compressed(..., feats=...) とした想定)
+                    with np.load(p) as data:
+                        slide_features.append(data['feats'])
+                except Exception as e:
+                    print(f"Error loading {p}: {e}")
+                    continue
+            
+            if not slide_features:
+                continue
+                
+            # numpy arrayのリストになっているので、取り扱いやすいようにstackするかリストのままで
+            # ここではリストのまま扱います (要素は (Dim,) のベクトル)
+            
+            total_rbcs = len(slide_features)
+            imgs_per_pair = n_rbc_set * 2
+            
+            # 特徴量が少なすぎてペアが作れない場合はスキップ
+            if total_rbcs < imgs_per_pair:
+                continue
+
+            # ★★★ 疑似Augmentation (Shuffle & Repeat) ★★★
+            # expansion_factor の回数だけ、シャッフルして異なる組み合わせを作る
+            for _ in range(expansion_factor):
+                # プールをコピーしてシャッフル
+                current_pool = slide_features.copy()
+                random.shuffle(current_pool)
+                
+                # ペア作成数
+                num_pairs = len(current_pool) // imgs_per_pair
+                
+                for i in range(num_pairs):
+                    # 前半セット (N, Dim)
+                    set1 = np.stack(current_pool[i * imgs_per_pair : i * imgs_per_pair + n_rbc_set])
+                    # 後半セット (N, Dim)
+                    set2 = np.stack(current_pool[i * imgs_per_pair + n_rbc_set : (i + 1) * imgs_per_pair])
+                    
+                    feature_pair_lst.append((set1, set2))
+
+    # === B. npzがない場合 (まだ特徴量抽出していない) ===
     else:
-        train_dataset, test_dataset = prep_bgcor_dataset(
-            path, num_rbc=num_rbc, show_imagedata=show_imagedata, ssl_transform=ssl_transform, data_save=dataset_save, save_path=save_path 
-            )
+        raise FileNotFoundError(
+            f"No .npz files found in {save_path}. \n"
+            "Please run 'image2feature' function first to generate feature vectors!"
+        )
+
+    print(f"Total pairs generated: {len(feature_pair_lst)} (Expansion: x{expansion_factor})")
+    
+    # データセット作成
+    return _create_point_dataset(feature_pair_lst, split_ratio, random_seed)
+
+
+def _create_point_dataset(
+    img_pair__lst, 
+    split_ratio: float = 0.8, 
+    random_seed: int = 24771
+    ):
+    """
+    リストからデータセットを作成し、訓練/テスト用に分割する内部関数
+    """
+    mydataset = PointDataset_RBC(img_pair__lst)
+    
+    dataset_size = len(mydataset)
+    train_size = int(split_ratio * dataset_size)
+    test_size = dataset_size - train_size
+
+    # --- 分割の再現性を確保 ---
+    generator = torch.Generator().manual_seed(random_seed)
+    train_dataset, test_dataset = random_split(
+        mydataset, [train_size, test_size], generator=generator
+    )
+
+    print("===============================================================================")
+    print("train:test =", str(len(train_dataset)),":", str(len(test_dataset)))
+    
+    return train_dataset, test_dataset
+
+
+def prep_smeardata_pointbt( #prep_smeardata_sslと同様外に持っていく関数
+    save_path="data/rbc_features",
+    n_rbc_set=100, 
+    expansion_factor=10,
+    batch_size:int=1, 
+    shuffle=(True, False),
+    num_workers:int=2, 
+    pin_memory:bool=True, 
+    ) -> Tuple[torch.utils.data.DataLoader, torch.utils.data.DataLoader]:
+    train_dataset, test_dataset = prep_pointnet_dataset(
+        save_path=save_path, n_rbc_set=n_rbc_set, expansion_factor=expansion_factor
+        )
 
     train_loader = prep_dataloader(
         train_dataset, batch_size, shuffle[0], num_workers, pin_memory
@@ -369,7 +664,7 @@ def prep_smeardata_ss_bgcor(
 
 
 
-# 以下downstream task用、適宜変更
+# 以下downstream task用、適宜変更 ==============================================================
 
 class Dataset_toViT2(torch.utils.data.Dataset):
     def __init__(self, mydataset):
